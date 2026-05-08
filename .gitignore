@@ -1,1 +1,19 @@
-node_modules
+# Python
+__pycache__/
+*.pyc
+venv/
+.env
+
+# Database
+*.db
+
+# Frontend
+node_modules/
+dist/
+
+# Model
+backend/model/*.h5
+
+# OS
+.DS_Store
+Thumbs.db

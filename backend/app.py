@@ -1,20 +1,18 @@
 from fastapi import FastAPI, File, UploadFile, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
-import tensorflow as tf
-import numpy as np
 from PIL import Image
 import io
-import os
 import json
 import uuid
 import time
-import bcrypt
-import jwt
+from services import prediction_service
 
 from database import engine, Base, get_db
 import models
+
+from schemas import UserCreate, UserLogin, ScanCreate
+from service.auth_service import get_password_hash, verify_password, create_access_token, get_current_user
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
@@ -29,127 +27,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# JWT Setup
-SECRET_KEY = "your-secret-key-keep-it-secret"
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7 # 1 week
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "model", "model.h5")
-
-model = tf.keras.models.load_model(MODEL_PATH)
-
-CLASS_NAMES = ["Blackheads", "Cyst", "Papules", "Pustules", "Whiteheads"]
-
-# Metadata per class: maps model class → (acne_type_label, severity, recommendations)
-CLASS_META = {
-    "Blackheads": {
-        "acneType": "Comedonal Acne",
-        "severity": "Mild",
-        "recommendations": [
-            "Use salicylic acid cleanser (2%) twice daily",
-            "Apply benzoyl peroxide gel (2.5-5%) to affected areas",
-            "Use non-comedogenic moisturizer",
-            "Consider retinoid cream (prescription)",
-            "Avoid picking or squeezing comedones",
-        ],
-    },
-    "Whiteheads": {
-        "acneType": "Comedonal Acne",
-        "severity": "Mild",
-        "recommendations": [
-            "Use salicylic acid cleanser (2%) twice daily",
-            "Apply benzoyl peroxide gel (2.5-5%) to affected areas",
-            "Use non-comedogenic moisturizer",
-            "Consider retinoid cream (prescription)",
-            "Avoid picking or squeezing comedones",
-        ],
-    },
-    "Papules": {
-        "acneType": "Inflammatory Acne",
-        "severity": "Moderate",
-        "recommendations": [
-            "Use benzoyl peroxide wash (5-10%)",
-            "Apply topical antibiotic (clindamycin or erythromycin)",
-            "Consider oral antibiotics (consult dermatologist)",
-            "Use oil-free, non-comedogenic products",
-            "Apply ice to reduce inflammation",
-            "Avoid touching or picking lesions",
-        ],
-    },
-    "Pustules": {
-        "acneType": "Inflammatory Acne",
-        "severity": "Moderate",
-        "recommendations": [
-            "Use benzoyl peroxide wash (5-10%)",
-            "Apply topical antibiotic (clindamycin or erythromycin)",
-            "Consider oral antibiotics (consult dermatologist)",
-            "Use oil-free, non-comedogenic products",
-            "Apply ice to reduce inflammation",
-            "Avoid touching or picking lesions",
-        ],
-    },
-    "Cyst": {
-        "acneType": "Cystic Acne",
-        "severity": "Severe",
-        "recommendations": [
-            "Consult dermatologist immediately",
-            "Consider isotretinoin (Accutane) - prescription only",
-            "Use gentle, fragrance-free cleanser",
-            "Apply warm compress to reduce pain",
-            "Avoid harsh scrubbing or exfoliation",
-            "Consider cortisone injections for large cysts",
-        ],
-    },
-}
-
-def preprocess_image(image: Image.Image):
-    image = image.resize((224,224))
-    image = np.array(image) / 255.0
-    image = np.expand_dims(image, axis=0)
-    return image
-
-# Pydantic models for API
-class UserCreate(BaseModel):
-    name: str
-    email: str
-    password: str
-
-class UserLogin(BaseModel):
-    email: str
-    password: str
-
-class ScanCreate(BaseModel):
-    image_data: str
-    acneType: str
-    severity: str
-    confidence: float
-    recommendations: list[str]
-
-# Auth Utils
-def get_password_hash(password):
-    return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-
-def verify_password(plain_password, hashed_password):
-    return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
-
-def create_access_token(data: dict):
-    to_encode = data.copy()
-    to_encode.update({"exp": time.time() + (ACCESS_TOKEN_EXPIRE_MINUTES * 60)})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
-
-def get_current_user(token: str, db: Session):
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str = payload.get("sub")
-        if user_id is None:
-            return None
-    except jwt.PyJWTError:
-        return None
-    user = db.query(models.User).filter(models.User.id == user_id).first()
-    return user
 
 async def get_user_from_header(authorization: str = Header(None), db: Session = Depends(get_db)):
     if not authorization or not authorization.startswith("Bearer "):
@@ -199,21 +76,8 @@ async def predict(file: UploadFile = File(...)):
     contents = await file.read()
     image = Image.open(io.BytesIO(contents)).convert("RGB")
 
-    processed = preprocess_image(image)
-
-    preds = model.predict(processed)
-    class_index = np.argmax(preds)
-
-    class_name = CLASS_NAMES[class_index]
-    meta = CLASS_META[class_name]
-
-    return {
-        "prediction": class_name,
-        "confidence": float(preds[0][class_index]),
-        "acneType": meta["acneType"],
-        "severity": meta["severity"],
-        "recommendations": meta["recommendations"],
-    }
+    prediction = prediction_service.predict_acne(image)
+    return prediction
 
 @app.post("/scans")
 def save_scan(scan: ScanCreate, db: Session = Depends(get_db), current_user: models.User = Depends(get_user_from_header)):
